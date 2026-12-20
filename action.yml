@@ -1,0 +1,187 @@
+name: "agent-pdb Trace Regression Check"
+description: "Validate recorded AI agent traces against step, latency, token, cost, and tool contracts in CI."
+author: "azidovex"
+
+branding:
+  icon: "activity"
+  color: "purple"
+
+inputs:
+  trace-path:
+    description: "Path to a SQLite trace DB, exported JSON trace file, directory of JSON traces, or a run ID."
+    required: true
+    default: ".agent_pdb/traces.sqlite"
+  contract:
+    description: "Optional path to a TOML/JSON CheckContract file."
+    required: false
+    default: ""
+  max-steps:
+    description: "Optional maximum allowed steps per run."
+    required: false
+    default: ""
+  max-duration-ms:
+    description: "Optional maximum allowed duration in milliseconds."
+    required: false
+    default: ""
+  max-tokens:
+    description: "Optional maximum allowed total tokens."
+    required: false
+    default: ""
+  max-cost-usd:
+    description: "Optional maximum allowed cost in USD."
+    required: false
+    default: ""
+  required-tools:
+    description: "Optional comma-separated list of tool names that must be called."
+    required: false
+    default: ""
+  forbidden-tools:
+    description: "Optional comma-separated list of tool names that must not be called."
+    required: false
+    default: ""
+  junit-path:
+    description: "Path to write JUnit XML results."
+    required: false
+    default: "agent-pdb-junit.xml"
+  markdown-summary-path:
+    description: "Path to write the Markdown summary report."
+    required: false
+    default: "agent-pdb-summary.md"
+  write-step-summary:
+    description: "Append the Markdown summary table to $GITHUB_STEP_SUMMARY."
+    required: false
+    default: "true"
+  comment-pr:
+    description: "Post the Markdown summary table as a pull request comment using gh CLI (requires pull-requests: write)."
+    required: false
+    default: "false"
+  python-version:
+    description: "Python version to use."
+    required: false
+    default: "3.12"
+  package-spec:
+    description: "Pip package specifier to install (e.g. 'agent-pdb' or '.' for local checkout)."
+    required: false
+    default: "agent-pdb"
+
+outputs:
+  passed:
+    description: "Whether all checked traces satisfied the contract ('true' or 'false')."
+    value: ${{ steps.run-check.outputs.passed }}
+  summary-path:
+    description: "Path to the generated Markdown summary file."
+    value: ${{ inputs.markdown-summary-path }}
+  junit-path:
+    description: "Path to the generated JUnit XML file."
+    value: ${{ inputs.junit-path }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Install agent-pdb
+      shell: bash
+      env:
+        PACKAGE_SPEC: ${{ inputs.package-spec }}
+      run: |
+        python -m pip install --upgrade pip
+        python -m pip install "$PACKAGE_SPEC"
+
+    - name: Run agent-pdb check
+      id: run-check
+      shell: bash
+      env:
+        TRACE_PATH: ${{ inputs.trace-path }}
+        CONTRACT_PATH: ${{ inputs.contract }}
+        MAX_STEPS: ${{ inputs.max-steps }}
+        MAX_DURATION_MS: ${{ inputs.max-duration-ms }}
+        MAX_TOKENS: ${{ inputs.max-tokens }}
+        MAX_COST_USD: ${{ inputs.max-cost-usd }}
+        REQUIRED_TOOLS: ${{ inputs.required-tools }}
+        FORBIDDEN_TOOLS: ${{ inputs.forbidden-tools }}
+        JUNIT_PATH: ${{ inputs.junit-path }}
+        SUMMARY_PATH: ${{ inputs.markdown-summary-path }}
+        WRITE_STEP_SUMMARY: ${{ inputs.write-step-summary }}
+      run: |
+        set +e
+        CMD=(agent-pdb check "$TRACE_PATH")
+
+        if [ -n "$CONTRACT_PATH" ]; then
+          CMD+=(--contract "$CONTRACT_PATH")
+        fi
+        if [ -n "$MAX_STEPS" ]; then
+          CMD+=(--max-steps "$MAX_STEPS")
+        fi
+        if [ -n "$MAX_DURATION_MS" ]; then
+          CMD+=(--max-duration-ms "$MAX_DURATION_MS")
+        fi
+        if [ -n "$MAX_TOKENS" ]; then
+          CMD+=(--max-tokens "$MAX_TOKENS")
+        fi
+        if [ -n "$MAX_COST_USD" ]; then
+          CMD+=(--max-cost-usd "$MAX_COST_USD")
+        fi
+        if [ -n "$REQUIRED_TOOLS" ]; then
+          IFS=',' read -ra REQ_ARR <<< "$REQUIRED_TOOLS"
+          for tool in "${REQ_ARR[@]}"; do
+            trimmed="${tool#"${tool%%[![:space:]]*}"}"
+            trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
+            if [ -n "$trimmed" ]; then
+              CMD+=(--required-tool "$trimmed")
+            fi
+          done
+        fi
+        if [ -n "$FORBIDDEN_TOOLS" ]; then
+          IFS=',' read -ra FORB_ARR <<< "$FORBIDDEN_TOOLS"
+          for tool in "${FORB_ARR[@]}"; do
+            trimmed="${tool#"${tool%%[![:space:]]*}"}"
+            trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
+            if [ -n "$trimmed" ]; then
+              CMD+=(--forbidden-tool "$trimmed")
+            fi
+          done
+        fi
+        if [ -n "$JUNIT_PATH" ]; then
+          CMD+=(--junit "$JUNIT_PATH")
+        fi
+        if [ -n "$SUMMARY_PATH" ]; then
+          CMD+=(--markdown-summary "$SUMMARY_PATH")
+        fi
+
+        "${CMD[@]}"
+        EXIT_CODE=$?
+
+        if [ "$EXIT_CODE" -eq 0 ]; then
+          echo "passed=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "passed=false" >> "$GITHUB_OUTPUT"
+        fi
+
+        if [ "$WRITE_STEP_SUMMARY" = "true" ] && [ -n "$SUMMARY_PATH" ] && [ -f "$SUMMARY_PATH" ]; then
+          cat "$SUMMARY_PATH" >> "$GITHUB_STEP_SUMMARY"
+        fi
+
+        echo "exit_code=$EXIT_CODE" >> "$GITHUB_OUTPUT"
+
+    - name: Comment PR with trace summary
+      if: ${{ inputs.comment-pr == 'true' && github.event_name == 'pull_request' }}
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        SUMMARY_PATH: ${{ inputs.markdown-summary-path }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+      run: |
+        if [ -n "$SUMMARY_PATH" ] && [ -f "$SUMMARY_PATH" ] && [ -n "$PR_NUMBER" ]; then
+          gh pr comment "$PR_NUMBER" --body-file "$SUMMARY_PATH"
+        fi
+
+    - name: Enforce contract check exit status
+      shell: bash
+      env:
+        CHECK_EXIT_CODE: ${{ steps.run-check.outputs.exit_code }}
+      run: |
+        exit "${CHECK_EXIT_CODE:-1}"
