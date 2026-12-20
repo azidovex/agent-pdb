@@ -5,13 +5,14 @@ from __future__ import annotations
 import copy
 import re
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from agent_pdb.models import RunRecord, StepRecord
+from agent_pdb.models import AgentPdbConfig, RunRecord, StepKind, StepRecord
 from agent_pdb.redactor import DEFAULT_REPLACEMENT, Redactor
 
 
@@ -242,3 +243,56 @@ def test_redactor_property_never_leaks_embedded_secrets_and_is_idempotent(
     twice = redactor.redact_text(once)
     assert secret not in once
     assert once == twice
+
+
+def test_redactor_from_config_and_store_session_wiring(
+    tmp_path: Path,
+    make_step: Callable[..., StepRecord],
+    make_run: Callable[..., RunRecord],
+) -> None:
+    """Configured extra_redaction_patterns wire into Redactor, TraceStore, and AgentSession."""
+    from agent_pdb.recorder import AgentSession
+    from agent_pdb.store import TraceStore
+
+    cfg = AgentPdbConfig(
+        trace_dir=str(tmp_path),
+        extra_redaction_patterns=[r"INTERNAL-[A-Z0-9]{6}"],
+        custom_redaction_patterns=[r"CUST-[0-9]{4}"],
+    )
+    redactor = Redactor.from_config(cfg)
+    assert len(redactor.custom_patterns) == 2
+
+    # Default Redactor is unaffected (no shared mutable state)
+    default_redactor = Redactor()
+    assert default_redactor.custom_patterns == ()
+    assert default_redactor.redact_text("INTERNAL-AB12CD") == "INTERNAL-AB12CD"
+
+    # Configured Redactor scrubs both extra and custom patterns
+    scrubbed = redactor.redact_text("id=INTERNAL-AB12CD ref=CUST-9876")
+    assert "INTERNAL-AB12CD" not in scrubbed
+    assert "CUST-9876" not in scrubbed
+    assert scrubbed.count(DEFAULT_REPLACEMENT) == 2
+
+    # TraceStore consumes config patterns cleanly
+    step = make_step(output_data={"note": "token INTERNAL-XY99ZZ and CUST-1111"})
+    run = make_run(steps=[step])
+    with TraceStore(tmp_path / "store.sqlite", config=cfg) as store:
+        store.save_run(run)
+        loaded = store.get_run(run.run_id)
+    assert loaded is not None
+    assert "INTERNAL-XY99ZZ" not in str(loaded.steps[0].output_data)
+    assert "CUST-1111" not in str(loaded.steps[0].output_data)
+
+    # AgentSession wires config extra_redaction_patterns into its internal TraceStore
+    with AgentSession("redaction-session", config=cfg) as session:
+        session.record_step(
+            kind=StepKind.TOOL,
+            name="lookup",
+            output_data={"ticket": "INTERNAL-ZZ0011"},
+        )
+        run_id = session.run_id
+    with TraceStore(cfg.db_path) as verify_store:
+        saved = verify_store.get_run(run_id)
+    assert saved is not None
+    assert "INTERNAL-ZZ0011" not in str(saved.steps[0].output_data)
+    assert DEFAULT_REPLACEMENT in str(saved.steps[0].output_data)

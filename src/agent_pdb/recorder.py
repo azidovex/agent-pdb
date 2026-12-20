@@ -273,7 +273,7 @@ class AgentSession:
         self._store = TraceStore(
             db_path=resolved_path,
             redact_secrets=should_redact,
-            custom_redaction_patterns=cfg.custom_redaction_patterns,
+            custom_redaction_patterns=cfg.all_redaction_patterns,
         )
         return self._store
 

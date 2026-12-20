@@ -13,7 +13,7 @@ from agent_pdb.config import (
     load_config,
     resolve_db_path,
 )
-from agent_pdb.models import AgentPdbConfig
+from agent_pdb.models import AgentPdbConfig, StepKind
 
 
 def test_find_config_file_searches_upward_and_from_file(tmp_path: Path) -> None:
@@ -146,3 +146,102 @@ def test_resolve_db_path_relative_and_absolute(tmp_path: Path) -> None:
     # Without explicit config, discovers from base_dir
     (tmp_path / CONFIG_FILENAME).write_text('db_name = "auto.sqlite"\n', encoding="utf-8")
     assert resolve_db_path(base_dir=tmp_path) == (tmp_path / ".agent_pdb" / "auto.sqlite").resolve()
+
+
+def test_load_config_pyproject_and_agent_pdb_toml_with_extra_redaction_patterns(
+    tmp_path: Path,
+) -> None:
+    """load_config discovers agent-pdb.toml and [tool.agent-pdb] in pyproject.toml."""
+    pyproject_dir = tmp_path / "pyproj"
+    pyproject_dir.mkdir()
+    pyproject_file = pyproject_dir / "pyproject.toml"
+    pyproject_file.write_text(
+        r"""
+[project]
+name = "demo"
+
+[tool.agent-pdb]
+trace_dir = "py_traces"
+extra_redaction_patterns = ['EMP-[0-9]{6}', 'SSN:\d{3}-\d{2}-\d{4}']
+""",
+        encoding="utf-8",
+    )
+
+    assert find_config_file(pyproject_dir) == pyproject_file.resolve()
+    cfg = load_config(base_dir=pyproject_dir)
+    assert cfg.trace_dir == "py_traces"
+    assert cfg.extra_redaction_patterns == ["EMP-[0-9]{6}", r"SSN:\d{3}-\d{2}-\d{4}"]
+    assert cfg.all_redaction_patterns == ("EMP-[0-9]{6}", r"SSN:\d{3}-\d{2}-\d{4}")
+
+    # Explicit pyproject.toml without [tool.agent-pdb] returns defaults cleanly
+    plain_pyproject = tmp_path / "plain" / "pyproject.toml"
+    plain_pyproject.parent.mkdir()
+    plain_pyproject.write_text('[project]\nname = "no-section"\n', encoding="utf-8")
+    assert load_config(plain_pyproject) == AgentPdbConfig()
+
+    # agent-pdb.toml discovery takes precedence over pyproject.toml in the same directory
+    alt_file = pyproject_dir / "agent-pdb.toml"
+    alt_file.write_text(
+        """
+[agent-pdb]
+extra_redaction_patterns = ["ALT-[A-Z]{4}"]
+""",
+        encoding="utf-8",
+    )
+    assert find_config_file(pyproject_dir) == alt_file.resolve()
+    alt_cfg = load_config(base_dir=pyproject_dir)
+    assert alt_cfg.extra_redaction_patterns == ["ALT-[A-Z]{4}"]
+
+
+def test_load_config_validates_redaction_regex_patterns(tmp_path: Path) -> None:
+    """Invalid or empty regex patterns in extra/custom_redaction_patterns raise ConfigError."""
+    bad_regex = tmp_path / "bad_regex.toml"
+    bad_regex.write_text(
+        """
+[agent-pdb]
+extra_redaction_patterns = ["VALID_[0-9]+", "[unclosed-group"]
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="Invalid redaction regex pattern"):
+        load_config(bad_regex)
+
+    empty_regex = tmp_path / "empty_regex.toml"
+    empty_regex.write_text(
+        """
+[agent-pdb]
+extra_redaction_patterns = [""]
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="must not be empty"):
+        load_config(empty_regex)
+
+
+def test_cli_redact_pattern_option_and_validation(tmp_path: Path) -> None:
+    """CLI --redact-pattern applies extra regexes and rejects invalid regex patterns."""
+    from typer.testing import CliRunner
+
+    from agent_pdb.cli import app
+    from agent_pdb.recorder import AgentSession
+
+    db_path = tmp_path / "cli_redact.sqlite"
+    with AgentSession("cli-redact-run", db_path=db_path, redact_secrets=False) as session:
+        session.record_step(kind=StepKind.TOOL, name="fetch", output_data={"code": "EMP-123456"})
+        run_id = session.run_id
+
+    runner = CliRunner()
+    res = runner.invoke(
+        app,
+        ["--db", str(db_path), "--redact-pattern", "EMP-[0-9]{6}", "inspect", run_id],
+    )
+    assert res.exit_code == 0, res.output
+    assert "EMP-123456" not in res.output
+    assert "[REDACTED]" in res.output
+
+    bad_res = runner.invoke(
+        app,
+        ["--db", str(db_path), "--redact-pattern", "[invalid", "list"],
+    )
+    assert bad_res.exit_code == 1
+    assert "Configuration error" in bad_res.output

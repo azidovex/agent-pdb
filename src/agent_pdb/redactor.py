@@ -6,7 +6,7 @@ import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from agent_pdb.models import RunRecord, StepRecord
+from agent_pdb.models import AgentPdbConfig, RunRecord, StepRecord
 
 DEFAULT_REPLACEMENT = "[REDACTED]"
 
@@ -179,10 +179,27 @@ class Redactor:
             re.compile(pattern) for pattern in custom_patterns
         ]
 
+    @classmethod
+    def from_config(
+        cls,
+        config: AgentPdbConfig,
+        *,
+        extra_patterns: Sequence[str] = (),
+        replacement: str = DEFAULT_REPLACEMENT,
+    ) -> Redactor:
+        """Build a :class:`Redactor` from an :class:`AgentPdbConfig` without mutating it."""
+        combined = tuple(dict.fromkeys((*config.all_redaction_patterns, *extra_patterns)))
+        return cls(custom_patterns=combined, replacement=replacement)
+
     @property
     def replacement(self) -> str:
         """Return the replacement token used for redacted secrets."""
         return self._replacement
+
+    @property
+    def custom_patterns(self) -> tuple[re.Pattern[str], ...]:
+        """Return the compiled custom regex patterns as an immutable tuple."""
+        return tuple(self._custom_patterns)
 
     def redact_text(self, text: str) -> str:
         """Scrub all matching secret patterns from a string.

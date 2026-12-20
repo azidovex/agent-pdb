@@ -152,6 +152,7 @@ class _CliState:
     db_path: Path | None = None
     trace_dir: Path | None = None
     config_path: Path | None = None
+    redact_patterns: tuple[str, ...] = ()
 
 
 def _version_callback(value: bool) -> None:
@@ -174,7 +175,17 @@ def main_callback(
     ] = None,
     config: Annotated[
         Path | None,
-        typer.Option("--config", help="Path to a .agent-pdb.toml configuration file."),
+        typer.Option(
+            "--config",
+            help="Path to a TOML config file (.agent-pdb.toml, agent-pdb.toml, or pyproject.toml).",
+        ),
+    ] = None,
+    redact_pattern: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--redact-pattern",
+            help="Additional regex pattern to redact from traces (repeatable).",
+        ),
     ] = None,
     version: Annotated[
         bool,
@@ -189,7 +200,12 @@ def main_callback(
 ) -> None:
     """Configure shared storage and configuration options for all subcommands."""
     _ = version
-    ctx.obj = _CliState(db_path=db, trace_dir=trace_dir, config_path=config)
+    ctx.obj = _CliState(
+        db_path=db,
+        trace_dir=trace_dir,
+        config_path=config,
+        redact_patterns=tuple(redact_pattern or ()),
+    )
 
 
 def _get_state(ctx: typer.Context) -> _CliState:
@@ -210,6 +226,15 @@ def _load_runtime_config(state: _CliState) -> AgentPdbConfig:
 
     if state.trace_dir is not None:
         cfg = cfg.model_copy(update={"trace_dir": str(state.trace_dir)})
+    if state.redact_patterns:
+        merged = [*cfg.extra_redaction_patterns, *state.redact_patterns]
+        try:
+            cfg = AgentPdbConfig.model_validate(
+                {**cfg.model_dump(), "extra_redaction_patterns": merged}
+            )
+        except ValidationError as exc:
+            _err_console.print(f"[bold red]Configuration error:[/bold red] {exc}")
+            raise typer.Exit(1) from exc
     return cfg
 
 
@@ -217,7 +242,7 @@ def _open_store(state: _CliState) -> tuple[TraceStore, AgentPdbConfig, Redactor]
     """Resolve the database path, open a TraceStore, and construct a Redactor."""
     cfg = _load_runtime_config(state)
     db_path = state.db_path.resolve() if state.db_path is not None else resolve_db_path(cfg)
-    redactor = Redactor(custom_patterns=cfg.custom_redaction_patterns)
+    redactor = Redactor.from_config(cfg)
     try:
         store = TraceStore(
             db_path,
@@ -906,7 +931,7 @@ def _load_runs_from_json_file(path: Path) -> list[RunRecord]:
 def _resolve_runs_for_check(target: str, state: _CliState) -> tuple[list[RunRecord], Redactor]:
     """Load runs for ``agent-pdb check`` from a JSON file, directory, SQLite DB, or run ID."""
     cfg = _load_runtime_config(state)
-    redactor = Redactor(custom_patterns=cfg.custom_redaction_patterns)
+    redactor = Redactor.from_config(cfg)
     candidate = Path(target)
 
     if candidate.is_file():

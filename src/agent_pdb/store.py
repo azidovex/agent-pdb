@@ -16,6 +16,7 @@ from typing import Any
 from pydantic import ValidationError
 
 from agent_pdb.models import (
+    AgentPdbConfig,
     RunRecord,
     RunStatus,
     StepKind,
@@ -139,6 +140,8 @@ class TraceStore:
         redact_secrets: bool = True,
         redactor: Redactor | None = None,
         custom_redaction_patterns: Sequence[str] = (),
+        extra_redaction_patterns: Sequence[str] = (),
+        config: AgentPdbConfig | None = None,
     ) -> None:
         """Open (and initialize if needed) the SQLite trace database.
 
@@ -147,6 +150,8 @@ class TraceStore:
             redact_secrets: When True, recursively redact payloads before persisting.
             redactor: Optional pre-configured :class:`Redactor` instance.
             custom_redaction_patterns: Additional regex patterns when creating a default redactor.
+            extra_redaction_patterns: Extra regex patterns merged into the default redactor.
+            config: Optional :class:`AgentPdbConfig` providing configured redaction patterns.
 
         Raises:
             TraceStoreError: If the database cannot be opened or is corrupted.
@@ -154,11 +159,15 @@ class TraceStore:
         self._is_memory = str(db_path) == ":memory:"
         self._db_path = Path(db_path) if not self._is_memory else Path(":memory:")
         self._redact_secrets = redact_secrets
-        self._redactor = (
-            redactor
-            if redactor is not None
-            else Redactor(custom_patterns=custom_redaction_patterns)
-        )
+        if redactor is not None:
+            self._redactor = redactor
+        else:
+            combined_patterns: list[str] = []
+            if config is not None:
+                combined_patterns.extend(config.all_redaction_patterns)
+            combined_patterns.extend(custom_redaction_patterns)
+            combined_patterns.extend(extra_redaction_patterns)
+            self._redactor = Redactor(custom_patterns=tuple(dict.fromkeys(combined_patterns)))
         self._lock = threading.RLock()
         self._closed = False
 
