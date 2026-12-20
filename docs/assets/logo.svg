@@ -1,0 +1,91 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="agent-pdb logo">
+  <defs>
+    <!-- Dark slate badge background (dual-theme friendly on light & dark GitHub) -->
+    <linearGradient id="badgeBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#131C31"/>
+      <stop offset="55%" stop-color="#0F172A"/>
+      <stop offset="100%" stop-color="#090D16"/>
+    </linearGradient>
+
+    <!-- Subtle top sheen on badge -->
+    <radialGradient id="badgeGlow" cx="35%" cy="18%" r="70%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.14"/>
+      <stop offset="60%" stop-color="#1E293B" stop-opacity="0.04"/>
+      <stop offset="100%" stop-color="#090D16" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Subtle badge rim gradient -->
+    <linearGradient id="badgeRim" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#475569" stop-opacity="0.9"/>
+      <stop offset="50%" stop-color="#334155" stop-opacity="0.7"/>
+      <stop offset="100%" stop-color="#1E293B" stop-opacity="0.95"/>
+    </linearGradient>
+
+    <!-- Time-travel rewind arc gradient (userSpaceOnUse for seamless arc + arrowhead join) -->
+    <linearGradient id="rewindArc" gradientUnits="userSpaceOnUse" x1="140" y1="360" x2="360" y2="120">
+      <stop offset="0%" stop-color="#6366F1"/>
+      <stop offset="48%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#22D3EE"/>
+    </linearGradient>
+
+    <!-- Debugger breakpoint dot gradient -->
+    <radialGradient id="breakpointFill" cx="35%" cy="30%" r="70%">
+      <stop offset="0%" stop-color="#FB7185"/>
+      <stop offset="45%" stop-color="#F43F5E"/>
+      <stop offset="100%" stop-color="#DC2626"/>
+    </radialGradient>
+
+    <!-- Soft glow for breakpoint -->
+    <filter id="breakpointGlow" x="-60%" y="-60%" width="220%" height="220%">
+      <feGaussianBlur stdDeviation="8" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+
+  <!-- Rounded dark-slate badge -->
+  <rect x="20" y="20" width="472" height="472" rx="108" ry="108" fill="url(#badgeBg)" stroke="url(#badgeRim)" stroke-width="5"/>
+  <rect x="20" y="20" width="472" height="472" rx="108" ry="108" fill="url(#badgeGlow)"/>
+
+  <!-- Subtle inner timeline tick marks (12, 3, 6 o'clock) -->
+  <g stroke="#334155" stroke-width="4" stroke-linecap="round" opacity="0.65">
+    <line x1="256" y1="66" x2="256" y2="80"/>
+    <line x1="446" y1="256" x2="432" y2="256"/>
+    <line x1="256" y1="446" x2="256" y2="432"/>
+  </g>
+
+  <!-- Counter-clockwise rewind / time-travel circular arrow -->
+  <!-- Circle cx=256 cy=256 r=146; tail at 140 deg (144.2, 349.8), head at 222 deg (147.5, 158.3) -->
+  <path
+    d="M 144.2 349.8 A 146 146 0 1 0 147.5 158.3"
+    fill="none"
+    stroke="url(#rewindArc)"
+    stroke-width="26"
+    stroke-linecap="round"
+  />
+
+  <!-- Crisp rewind arrowhead seamlessly anchored at (147.5, 158.3), pointing CCW toward breakpoint -->
+  <path
+    d="M 144.0 113.0 L 147.5 158.3 L 192.5 155.0"
+    fill="none"
+    stroke="url(#rewindArc)"
+    stroke-width="26"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+
+  <!-- Debugger breakpoint dot at 9 o'clock (110, 256) -->
+  <circle cx="110" cy="256" r="40" fill="#F43F5E" fill-opacity="0.18"/>
+  <circle cx="110" cy="256" r="26" fill="url(#breakpointFill)" filter="url(#breakpointGlow)"/>
+  <circle cx="110" cy="256" r="26" fill="none" stroke="#FDA4AF" stroke-opacity="0.45" stroke-width="2.5"/>
+
+  <!-- Terminal prompt motif ( >_ ) optically centered inside the ring -->
+  <g fill="none" stroke="#F8FAFC" stroke-width="24" stroke-linecap="round" stroke-linejoin="round">
+    <!-- Chevron > -->
+    <path d="M 202 212 L 254 256 L 202 300"/>
+    <!-- Cursor underscore _ -->
+    <line x1="272" y1="300" x2="338" y2="300"/>
+  </g>
+</svg>

@@ -1,0 +1,70 @@
+site_name: agent-pdb
+site_description: pdb for AI agents. Record, inspect, diff, and time-travel replay any agent run.
+site_url: https://azidovex.github.io/agent-pdb/
+repo_name: azidovex/agent-pdb
+repo_url: https://github.com/azidovex/agent-pdb
+edit_uri: edit/main/docs/
+
+theme:
+  name: material
+  logo: assets/logo.svg
+  favicon: assets/logo.svg
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: slate
+      accent: red
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: slate
+      accent: red
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+  features:
+    - navigation.instant
+    - navigation.tracking
+    - navigation.tabs
+    - navigation.sections
+    - navigation.top
+    - content.code.copy
+    - content.code.annotate
+    - search.suggest
+    - search.highlight
+
+plugins:
+  - search
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - def_list
+  - pymdownx.details
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.inlinehilite
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+  - pymdownx.tabbed:
+      alternate_style: true
+  - tables
+  - toc:
+      permalink: true
+
+nav:
+  - Home: index.md
+  - Quickstart: quickstart.md
+  - Guides:
+      - Recording Traces: guide/recording.md
+      - Time-Travel Replay & Diff: guide/replay.md
+      - CLI, Stepper & Web UI: guide/cli-and-ui.md
+      - CI Regression Gate: guide/ci-gate.md
+      - Security & Redaction: guide/security.md
+  - API Reference: api.md
+  - Benchmarks: benchmarks.md
