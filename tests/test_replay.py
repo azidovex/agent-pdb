@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+from collections.abc import AsyncIterator, Iterator
 from typing import Any
 
 import pytest
@@ -346,3 +347,184 @@ def test_replay_regression_nested_tools_and_override_after_fork_step() -> None:
         assert child.steps[3].name == "final_tool"
         assert child.steps[3].output_data == 9999
         assert child.steps[3].metadata.get("overridden") is True
+
+
+def test_replay_sync_streaming_generator_and_override_and_midstream_error() -> None:
+    """ReplayEngine deterministically replays sync streaming generators, overrides, and errors."""
+    live_calls: list[str] = []
+    suffix = "v1"
+
+    @trace_llm
+    def stream_plan(goal: str) -> Iterator[str]:
+        live_calls.append("stream_plan")
+        yield f"{goal}:"
+        yield f"stepA-{suffix}"
+
+    @trace_tool
+    def finalize(plan_text: str) -> str:
+        live_calls.append("finalize")
+        return f"done:{plan_text}:{suffix}"
+
+    def workflow(goal: str) -> str:
+        assembled = "".join(stream_plan(goal))
+        return finalize(assembled)
+
+    with TraceStore(":memory:") as store:
+        with AgentSession("stream-parent", store=store) as parent_sess:
+            out1 = workflow("ship")
+        assert out1 == "done:ship:stepA-v1:v1"
+        assert live_calls == ["stream_plan", "finalize"]
+
+        live_calls.clear()
+        suffix = "v2"
+        engine = ReplayEngine(store)
+
+        # Replay from step 2: step 1 (stream_plan) is mocked as a generator without calling body
+        child = engine.replay(parent_sess.run_id, workflow, from_step=2, args=("ship",))
+        assert live_calls == ["finalize"]
+        assert child.steps[0].replayed is True
+        assert child.steps[0].metadata["stream"] is True
+        assert child.steps[0].metadata["chunks"] == ["ship:", "stepA-v1"]
+        assert child.steps[1].replayed is False
+        assert child.steps[1].output_data == "done:ship:stepA-v1:v2"
+
+        # Replay with override on streaming step 1
+        live_calls.clear()
+        child_override = engine.replay(
+            parent_sess.run_id,
+            workflow,
+            from_step=2,
+            args=("ship",),
+            overrides={1: ["override:", "chunks"]},
+        )
+        assert live_calls == ["finalize"]
+        assert child_override.steps[0].metadata["chunks"] == ["override:", "chunks"]
+        assert child_override.steps[1].output_data == "done:override:chunks:v2"
+
+        # Mid-stream exception replay yields recorded partial chunks then raises ReplayedStepError
+        @trace_llm
+        def flaky_stream() -> Iterator[str]:
+            live_calls.append("flaky_stream")
+            yield "ok-1"
+            raise RuntimeError("network drop")
+
+        @trace_tool
+        def recover(partial: list[str]) -> str:
+            live_calls.append("recover")
+            return f"recovered:{','.join(partial)}"
+
+        def flaky_workflow() -> str:
+            got: list[str] = []
+            try:
+                for ch in flaky_stream():
+                    got.append(ch)
+            except (RuntimeError, ReplayedStepError):
+                pass
+            return recover(got)
+
+        live_calls.clear()
+        with AgentSession("flaky-parent", store=store) as flaky_parent:
+            assert flaky_workflow() == "recovered:ok-1"
+        assert live_calls == ["flaky_stream", "recover"]
+
+        live_calls.clear()
+        replayed_chunks: list[str] = []
+
+        def catch_replay_workflow() -> str:
+            with pytest.raises(ReplayedStepError, match="network drop") as exc_info:
+                for ch in flaky_stream():
+                    replayed_chunks.append(ch)
+            assert exc_info.value.original_error_type == "RuntimeError"
+            return recover(replayed_chunks)
+
+        err_child = engine.replay(flaky_parent.run_id, catch_replay_workflow, from_step=2)
+        assert live_calls == ["recover"]
+        assert replayed_chunks == ["ok-1"]
+        assert err_child.steps[0].replayed is True
+        assert err_child.steps[0].error == "network drop"
+
+
+def test_replay_async_streaming_generator_and_midstream_error() -> None:
+    """ReplayEngine deterministically replays async streaming generators and mid-stream errors."""
+    live_calls: list[str] = []
+    suffix = "v1"
+
+    @trace_llm
+    async def astream_plan(goal: str) -> AsyncIterator[str]:
+        live_calls.append("astream_plan")
+        yield f"{goal}:"
+        await asyncio.sleep(0)
+        yield f"async-{suffix}"
+
+    @trace_tool
+    async def afinalize(plan_text: str) -> str:
+        live_calls.append("afinalize")
+        return f"adone:{plan_text}:{suffix}"
+
+    async def aworkflow(goal: str) -> str:
+        parts = [chunk async for chunk in astream_plan(goal)]
+        return await afinalize("".join(parts))
+
+    @trace_llm
+    async def aflaky_stream() -> AsyncIterator[str]:
+        live_calls.append("aflaky_stream")
+        yield "a-ok-1"
+        await asyncio.sleep(0)
+        raise ValueError("async drop")
+
+    async def _run() -> None:
+        with TraceStore(":memory:") as store:
+            async with AgentSession("astream-parent", store=store) as parent_sess:
+                out1 = await aworkflow("launch")
+            assert out1 == "adone:launch:async-v1:v1"
+            assert live_calls == ["astream_plan", "afinalize"]
+
+            live_calls.clear()
+            nonlocal suffix
+            suffix = "v2"
+            engine = ReplayEngine(store)
+
+            child = await engine.areplay(
+                parent_sess.run_id,
+                aworkflow,
+                from_step=2,
+                args=("launch",),
+            )
+            assert live_calls == ["afinalize"]
+            assert child.steps[0].replayed is True
+            assert child.steps[0].metadata["stream"] is True
+            assert child.steps[0].metadata["chunks"] == ["launch:", "async-v1"]
+            assert child.steps[1].output_data == "adone:launch:async-v1:v2"
+
+            # Async mid-stream exception replay
+            @trace_tool
+            async def arecover(partial: list[str]) -> str:
+                live_calls.append("arecover")
+                return f"arecovered:{','.join(partial)}"
+
+            live_calls.clear()
+            async with AgentSession("aflaky-parent", store=store) as flaky_parent:
+                got: list[str] = []
+                with contextlib.suppress(ValueError):
+                    async for c in aflaky_stream():
+                        got.append(c)
+                assert await arecover(got) == "arecovered:a-ok-1"
+            assert live_calls == ["aflaky_stream", "arecover"]
+
+            live_calls.clear()
+            replayed_chunks: list[str] = []
+
+            async def catch_async_replay() -> str:
+                with pytest.raises(ReplayedStepError, match="async drop") as exc_info:
+                    async for ch in aflaky_stream():
+                        replayed_chunks.append(ch)
+                assert exc_info.value.original_error_type == "ValueError"
+                return await arecover(replayed_chunks)
+
+            err_child = await engine.areplay(flaky_parent.run_id, catch_async_replay, from_step=2)
+            assert live_calls == ["arecover"]
+            assert replayed_chunks == ["a-ok-1"]
+            assert err_child.steps[0].replayed is True
+            assert err_child.steps[0].error == "async drop"
+
+    asyncio.run(_run())

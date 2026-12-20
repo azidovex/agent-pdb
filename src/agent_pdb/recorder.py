@@ -7,7 +7,7 @@ import functools
 import inspect
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -49,6 +49,8 @@ class ReplayResolution:
     error_type: str | None = None
     overridden: bool = False
     nested_steps: tuple[StepRecord, ...] = ()
+    stream: bool = False
+    chunks: tuple[Any, ...] = ()
 
 
 class ReplayContextProtocol(Protocol):
@@ -694,6 +696,434 @@ class AgentSession:
         )
         return result
 
+    def _execute_traced_sync_gen(
+        self,
+        func: Callable[P, Iterator[Any]],
+        *,
+        kind: StepKind,
+        step_name: str,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+        token_extractor: Callable[[Any], TokenUsage | None] | None = None,
+        extra_metadata: dict[str, Any] | None = None,
+    ) -> Iterator[Any]:
+        """Execute (or replay-mock) a synchronous generator function, yielding chunks live."""
+        step_index = self.next_step_index()
+        started_at = datetime.now(UTC)
+        captured_input = _capture_call_inputs(func, args, kwargs)
+        meta = dict(extra_metadata) if extra_metadata is not None else {}
+
+        if self._replay_context is not None and self._replay_context.should_mock(step_index):
+            resolution = self._replay_context.resolve_step(
+                step_index,
+                kind=kind,
+                name=step_name,
+            )
+            if resolution.metadata:
+                meta.update(resolution.metadata)
+            if resolution.overridden:
+                meta["overridden"] = True
+            replay_chunks = _resolve_replay_chunks(resolution)
+
+            def _replay_gen() -> Iterator[Any]:
+                yielded: list[Any] = []
+                try:
+                    for chunk in replay_chunks:
+                        yielded.append(chunk)
+                        yield chunk
+                    if resolution.error is not None:
+                        step_meta = {
+                            **meta,
+                            "stream": True,
+                            "chunks": list(yielded),
+                            "chunk_count": len(yielded),
+                        }
+                        self.record_step(
+                            kind=kind,
+                            name=step_name,
+                            input_data=captured_input,
+                            output_data=_aggregate_stream_chunks(yielded) if yielded else None,
+                            error=resolution.error,
+                            error_type=resolution.error_type,
+                            tokens=resolution.tokens,
+                            metadata=step_meta,
+                            replayed=True,
+                            step_index=step_index,
+                            started_at=started_at,
+                        )
+                        raise ReplayedStepError(
+                            resolution.error,
+                            original_error_type=resolution.error_type,
+                        )
+                except GeneratorExit:
+                    step_meta = {
+                        **meta,
+                        "stream": True,
+                        "chunks": list(yielded),
+                        "chunk_count": len(yielded),
+                        "stream_closed_early": True,
+                    }
+                    self.record_step(
+                        kind=kind,
+                        name=step_name,
+                        input_data=captured_input,
+                        output_data=_aggregate_stream_chunks(yielded),
+                        tokens=resolution.tokens,
+                        metadata=step_meta,
+                        replayed=True,
+                        step_index=step_index,
+                        started_at=started_at,
+                    )
+                    raise
+
+                step_meta = {
+                    **meta,
+                    "stream": True,
+                    "chunks": list(yielded),
+                    "chunk_count": len(yielded),
+                }
+                self.record_step(
+                    kind=kind,
+                    name=step_name,
+                    input_data=captured_input,
+                    output_data=resolution.output_data,
+                    tokens=resolution.tokens,
+                    metadata=step_meta,
+                    replayed=True,
+                    step_index=step_index,
+                    started_at=started_at,
+                )
+                self._record_replayed_nested_steps(resolution.nested_steps)
+
+            return _replay_gen()
+
+        start_perf = time.perf_counter()
+        raw_gen = func(*args, **kwargs)
+
+        def _live_gen() -> Iterator[Any]:
+            chunks: list[Any] = []
+            try:
+                for chunk in raw_gen:
+                    chunks.append(chunk)
+                    yield chunk
+            except GeneratorExit:
+                elapsed_ms = max(0.0, (time.perf_counter() - start_perf) * 1000.0)
+                aggregated = _aggregate_stream_chunks(chunks)
+                tokens = (
+                    _extract_stream_tokens(chunks, aggregated, token_extractor)
+                    if kind == StepKind.LLM
+                    else None
+                )
+                step_meta = {
+                    **meta,
+                    "stream": True,
+                    "chunks": list(chunks),
+                    "chunk_count": len(chunks),
+                    "stream_closed_early": True,
+                }
+                self.record_step(
+                    kind=kind,
+                    name=step_name,
+                    input_data=captured_input,
+                    output_data=aggregated,
+                    duration_ms=elapsed_ms,
+                    tokens=tokens,
+                    metadata=step_meta,
+                    replayed=False,
+                    step_index=step_index,
+                    started_at=started_at,
+                )
+                raise
+            except BaseException as exc:
+                elapsed_ms = max(0.0, (time.perf_counter() - start_perf) * 1000.0)
+                nested_count = self._step_counter - step_index
+                step_meta = {
+                    **meta,
+                    "stream": True,
+                    "chunks": list(chunks),
+                    "chunk_count": len(chunks),
+                }
+                if nested_count > 0:
+                    step_meta["nested_step_count"] = nested_count
+                self.record_step(
+                    kind=kind,
+                    name=step_name,
+                    input_data=captured_input,
+                    output_data=_aggregate_stream_chunks(chunks) if chunks else None,
+                    duration_ms=elapsed_ms,
+                    error=str(exc),
+                    error_type=type(exc).__name__,
+                    metadata=step_meta,
+                    replayed=False,
+                    step_index=step_index,
+                    started_at=started_at,
+                )
+                raise
+
+            elapsed_ms = max(0.0, (time.perf_counter() - start_perf) * 1000.0)
+            nested_count = self._step_counter - step_index
+            aggregated = _aggregate_stream_chunks(chunks)
+            tokens = (
+                _extract_stream_tokens(chunks, aggregated, token_extractor)
+                if kind == StepKind.LLM
+                else None
+            )
+            step_meta = {
+                **meta,
+                "stream": True,
+                "chunks": list(chunks),
+                "chunk_count": len(chunks),
+            }
+            if nested_count > 0:
+                step_meta["nested_step_count"] = nested_count
+            self.record_step(
+                kind=kind,
+                name=step_name,
+                input_data=captured_input,
+                output_data=aggregated,
+                duration_ms=elapsed_ms,
+                tokens=tokens,
+                metadata=step_meta,
+                replayed=False,
+                step_index=step_index,
+                started_at=started_at,
+            )
+
+        return _live_gen()
+
+    def _execute_traced_async_gen(
+        self,
+        func: Callable[P, AsyncIterator[Any]],
+        *,
+        kind: StepKind,
+        step_name: str,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+        token_extractor: Callable[[Any], TokenUsage | None] | None = None,
+        extra_metadata: dict[str, Any] | None = None,
+    ) -> AsyncIterator[Any]:
+        """Execute (or replay-mock) an async generator function, yielding chunks live."""
+        step_index = self.next_step_index()
+        started_at = datetime.now(UTC)
+        captured_input = _capture_call_inputs(func, args, kwargs)
+        meta = dict(extra_metadata) if extra_metadata is not None else {}
+
+        if self._replay_context is not None and self._replay_context.should_mock(step_index):
+            resolution = self._replay_context.resolve_step(
+                step_index,
+                kind=kind,
+                name=step_name,
+            )
+            if resolution.metadata:
+                meta.update(resolution.metadata)
+            if resolution.overridden:
+                meta["overridden"] = True
+            replay_chunks = _resolve_replay_chunks(resolution)
+
+            async def _replay_agen() -> AsyncIterator[Any]:
+                yielded: list[Any] = []
+                try:
+                    for chunk in replay_chunks:
+                        yielded.append(chunk)
+                        yield chunk
+                    if resolution.error is not None:
+                        step_meta = {
+                            **meta,
+                            "stream": True,
+                            "chunks": list(yielded),
+                            "chunk_count": len(yielded),
+                        }
+                        self.record_step(
+                            kind=kind,
+                            name=step_name,
+                            input_data=captured_input,
+                            output_data=_aggregate_stream_chunks(yielded) if yielded else None,
+                            error=resolution.error,
+                            error_type=resolution.error_type,
+                            tokens=resolution.tokens,
+                            metadata=step_meta,
+                            replayed=True,
+                            step_index=step_index,
+                            started_at=started_at,
+                        )
+                        raise ReplayedStepError(
+                            resolution.error,
+                            original_error_type=resolution.error_type,
+                        )
+                except GeneratorExit:
+                    step_meta = {
+                        **meta,
+                        "stream": True,
+                        "chunks": list(yielded),
+                        "chunk_count": len(yielded),
+                        "stream_closed_early": True,
+                    }
+                    self.record_step(
+                        kind=kind,
+                        name=step_name,
+                        input_data=captured_input,
+                        output_data=_aggregate_stream_chunks(yielded),
+                        tokens=resolution.tokens,
+                        metadata=step_meta,
+                        replayed=True,
+                        step_index=step_index,
+                        started_at=started_at,
+                    )
+                    raise
+
+                step_meta = {
+                    **meta,
+                    "stream": True,
+                    "chunks": list(yielded),
+                    "chunk_count": len(yielded),
+                }
+                self.record_step(
+                    kind=kind,
+                    name=step_name,
+                    input_data=captured_input,
+                    output_data=resolution.output_data,
+                    tokens=resolution.tokens,
+                    metadata=step_meta,
+                    replayed=True,
+                    step_index=step_index,
+                    started_at=started_at,
+                )
+                self._record_replayed_nested_steps(resolution.nested_steps)
+
+            return _replay_agen()
+
+        start_perf = time.perf_counter()
+        raw_agen = func(*args, **kwargs)
+
+        async def _live_agen() -> AsyncIterator[Any]:
+            chunks: list[Any] = []
+            try:
+                async for chunk in raw_agen:
+                    chunks.append(chunk)
+                    yield chunk
+            except GeneratorExit:
+                elapsed_ms = max(0.0, (time.perf_counter() - start_perf) * 1000.0)
+                aggregated = _aggregate_stream_chunks(chunks)
+                tokens = (
+                    _extract_stream_tokens(chunks, aggregated, token_extractor)
+                    if kind == StepKind.LLM
+                    else None
+                )
+                step_meta = {
+                    **meta,
+                    "stream": True,
+                    "chunks": list(chunks),
+                    "chunk_count": len(chunks),
+                    "stream_closed_early": True,
+                }
+                self.record_step(
+                    kind=kind,
+                    name=step_name,
+                    input_data=captured_input,
+                    output_data=aggregated,
+                    duration_ms=elapsed_ms,
+                    tokens=tokens,
+                    metadata=step_meta,
+                    replayed=False,
+                    step_index=step_index,
+                    started_at=started_at,
+                )
+                raise
+            except BaseException as exc:
+                elapsed_ms = max(0.0, (time.perf_counter() - start_perf) * 1000.0)
+                nested_count = self._step_counter - step_index
+                step_meta = {
+                    **meta,
+                    "stream": True,
+                    "chunks": list(chunks),
+                    "chunk_count": len(chunks),
+                }
+                if nested_count > 0:
+                    step_meta["nested_step_count"] = nested_count
+                self.record_step(
+                    kind=kind,
+                    name=step_name,
+                    input_data=captured_input,
+                    output_data=_aggregate_stream_chunks(chunks) if chunks else None,
+                    duration_ms=elapsed_ms,
+                    error=str(exc),
+                    error_type=type(exc).__name__,
+                    metadata=step_meta,
+                    replayed=False,
+                    step_index=step_index,
+                    started_at=started_at,
+                )
+                raise
+
+            elapsed_ms = max(0.0, (time.perf_counter() - start_perf) * 1000.0)
+            nested_count = self._step_counter - step_index
+            aggregated = _aggregate_stream_chunks(chunks)
+            tokens = (
+                _extract_stream_tokens(chunks, aggregated, token_extractor)
+                if kind == StepKind.LLM
+                else None
+            )
+            step_meta = {
+                **meta,
+                "stream": True,
+                "chunks": list(chunks),
+                "chunk_count": len(chunks),
+            }
+            if nested_count > 0:
+                step_meta["nested_step_count"] = nested_count
+            self.record_step(
+                kind=kind,
+                name=step_name,
+                input_data=captured_input,
+                output_data=aggregated,
+                duration_ms=elapsed_ms,
+                tokens=tokens,
+                metadata=step_meta,
+                replayed=False,
+                step_index=step_index,
+                started_at=started_at,
+            )
+
+        return _live_agen()
+
+
+def _aggregate_stream_chunks(chunks: Sequence[Any]) -> Any:
+    """Aggregate streamed chunks into a single output payload."""
+    if not chunks:
+        return []
+    if all(isinstance(chunk, str) for chunk in chunks):
+        return "".join(chunks)
+    return list(chunks)
+
+
+def _extract_stream_tokens(
+    chunks: Sequence[Any],
+    aggregated: Any,
+    token_extractor: Callable[[Any], TokenUsage | None] | None,
+) -> TokenUsage | None:
+    """Extract token usage from an aggregated stream output or the final chunk carrying usage."""
+    if token_extractor is not None:
+        return token_extractor(aggregated)
+    usage = extract_token_usage(aggregated)
+    if usage is not None:
+        return usage
+    for chunk in reversed(chunks):
+        chunk_usage = extract_token_usage(chunk)
+        if chunk_usage is not None:
+            return chunk_usage
+    return None
+
+
+def _resolve_replay_chunks(resolution: ReplayResolution) -> tuple[Any, ...]:
+    """Determine the sequence of chunks to yield when replaying a streaming step."""
+    if resolution.stream or resolution.chunks:
+        return resolution.chunks
+    if isinstance(resolution.output_data, list):
+        return tuple(resolution.output_data)
+    if resolution.output_data is not None:
+        return (resolution.output_data,)
+    return ()
+
 
 def _make_step_decorator(
     kind: StepKind,
@@ -706,6 +1136,44 @@ def _make_step_decorator(
 
     def decorator(func: Callable[P, R]) -> Callable[P, R]:
         step_name = name if name is not None else getattr(func, "__name__", str(func))
+
+        if inspect.isasyncgenfunction(func):
+
+            @functools.wraps(func)
+            def async_gen_wrapper(*args: P.args, **kwargs: P.kwargs) -> Any:
+                session = get_current_session()
+                if session is None:
+                    return func(*args, **kwargs)
+                return session._execute_traced_async_gen(
+                    func,
+                    kind=kind,
+                    step_name=step_name,
+                    args=args,
+                    kwargs=kwargs,
+                    token_extractor=token_extractor,
+                    extra_metadata=extra_metadata,
+                )
+
+            return async_gen_wrapper
+
+        if inspect.isgeneratorfunction(func):
+
+            @functools.wraps(func)
+            def sync_gen_wrapper(*args: P.args, **kwargs: P.kwargs) -> Any:
+                session = get_current_session()
+                if session is None:
+                    return func(*args, **kwargs)
+                return session._execute_traced_sync_gen(
+                    func,
+                    kind=kind,
+                    step_name=step_name,
+                    args=args,
+                    kwargs=kwargs,
+                    token_extractor=token_extractor,
+                    extra_metadata=extra_metadata,
+                )
+
+            return sync_gen_wrapper
 
         if inspect.iscoroutinefunction(func):
 

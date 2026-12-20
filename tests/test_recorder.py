@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncGenerator, AsyncIterator, Generator, Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -322,3 +323,152 @@ def test_regression_client_wrappers_are_idempotent() -> None:
             ol()
         loaded = store.get_run(sess.run_id)
         assert len(loaded.steps) == 4
+
+
+def test_trace_llm_sync_generator_recording_redaction_and_errors(tmp_path: Path) -> None:
+    """Sync @trace_llm generators yield live, aggregate, redact secrets, and handle errors."""
+    db_path = tmp_path / "sync_stream.sqlite"
+    secret = "sk-proj-StreamSecret1234567890abcdef"
+
+    @trace_llm(model="gpt-4o-mini")
+    def stream_tokens(prompt: str) -> Generator[str, None, None]:
+        yield f"Hello {prompt}: "
+        yield secret
+        yield " done"
+
+    @trace_llm(model="gpt-4o-mini")
+    def stream_dict_chunks() -> Iterator[dict[str, Any]]:
+        yield {"delta": "part-1"}
+        yield {"delta": "part-2", "usage": {"prompt_tokens": 12, "completion_tokens": 8}}
+
+    @trace_llm
+    def failing_stream() -> Iterator[str]:
+        yield "chunk-1"
+        raise RuntimeError("stream interrupted")
+
+    # Outside session: transparent pass-through
+    assert list(stream_tokens("world")) == ["Hello world: ", secret, " done"]
+
+    with AgentSession("sync-stream-run", db_path=db_path) as sess:
+        received: list[str] = []
+        gen = stream_tokens("user")
+        for chunk in gen:
+            received.append(chunk)
+        assert received == ["Hello user: ", secret, " done"]
+
+        dict_chunks = list(stream_dict_chunks())
+        assert len(dict_chunks) == 2
+
+        # Early close via break
+        early_gen = stream_tokens("early")
+        first = next(early_gen)
+        assert first == "Hello early: "
+        early_gen.close()
+
+        # Mid-stream exception
+        partial: list[str] = []
+        with pytest.raises(RuntimeError, match="stream interrupted"):
+            for item in failing_stream():
+                partial.append(item)
+        assert partial == ["chunk-1"]
+        run_id = sess.run_id
+
+    with TraceStore(db_path) as store:
+        saved = store.get_run(run_id)
+    assert saved is not None
+    assert len(saved.steps) == 4
+
+    # Step 1: aggregated string output and chunks redacted before persistence
+    s1 = saved.steps[0]
+    assert s1.kind == StepKind.LLM
+    assert s1.metadata["stream"] is True
+    assert s1.metadata["chunk_count"] == 3
+    assert secret not in str(s1.output_data)
+    assert "[REDACTED]" in str(s1.output_data)
+    assert secret not in str(s1.metadata["chunks"])
+    assert "[REDACTED]" in s1.metadata["chunks"]
+
+    # Step 2: dict chunks preserve list output and extract usage from final chunk
+    s2 = saved.steps[1]
+    assert isinstance(s2.output_data, list)
+    assert len(s2.output_data) == 2
+    assert s2.tokens is not None
+    assert s2.tokens.total_tokens == 20
+
+    # Step 3: early close recorded cleanly
+    s3 = saved.steps[2]
+    assert s3.metadata["stream_closed_early"] is True
+    assert s3.metadata["chunk_count"] == 1
+    assert s3.output_data == "Hello early: "
+
+    # Step 4: mid-stream exception records partial chunks and error details
+    s4 = saved.steps[3]
+    assert s4.error == "stream interrupted"
+    assert s4.error_type == "RuntimeError"
+    assert s4.output_data == "chunk-1"
+    assert s4.metadata["chunks"] == ["chunk-1"]
+
+
+def test_trace_llm_async_generator_recording_redaction_and_errors(tmp_path: Path) -> None:
+    """Async @trace_llm generators yield live, aggregate, redact secrets, and handle errors."""
+    db_path = tmp_path / "async_stream.sqlite"
+    secret = "sk-ant-api03-AsyncStreamSecret1234567890"
+
+    @trace_llm(model="claude-3-5-sonnet")
+    async def astream_tokens(prompt: str) -> AsyncGenerator[str, None]:
+        yield f"Hi {prompt} "
+        await asyncio.sleep(0)
+        yield secret
+
+    @trace_llm
+    async def afailing_stream() -> AsyncIterator[str]:
+        yield "alpha"
+        await asyncio.sleep(0)
+        raise ValueError("async stream failed")
+
+    async def _run() -> str:
+        # Outside session pass-through
+        outside = [c async for c in astream_tokens("guest")]
+        assert outside == ["Hi guest ", secret]
+
+        async with AgentSession("async-stream-run", db_path=db_path) as sess:
+            chunks = [c async for c in astream_tokens("orion")]
+            assert chunks == ["Hi orion ", secret]
+
+            # Early close
+            agen = astream_tokens("early")
+            first = await agen.__anext__()
+            assert first == "Hi early "
+            await agen.aclose()
+
+            # Mid-stream exception
+            partial: list[str] = []
+            with pytest.raises(ValueError, match="async stream failed"):
+                async for item in afailing_stream():
+                    partial.append(item)
+            assert partial == ["alpha"]
+            return sess.run_id
+
+    run_id = asyncio.run(_run())
+
+    with TraceStore(db_path) as store:
+        saved = store.get_run(run_id)
+    assert saved is not None
+    assert len(saved.steps) == 3
+
+    s1 = saved.steps[0]
+    assert s1.metadata["stream"] is True
+    assert s1.metadata["chunk_count"] == 2
+    assert secret not in str(s1.output_data)
+    assert secret not in str(s1.metadata["chunks"])
+    assert "[REDACTED]" in str(s1.output_data)
+
+    s2 = saved.steps[1]
+    assert s2.metadata["stream_closed_early"] is True
+    assert s2.output_data == "Hi early "
+
+    s3 = saved.steps[2]
+    assert s3.error == "async stream failed"
+    assert s3.error_type == "ValueError"
+    assert s3.output_data == "alpha"
+    assert s3.metadata["chunks"] == ["alpha"]
