@@ -1,0 +1,51 @@
+name: Feature Request
+description: Suggest an idea, adapter, or improvement for agent-pdb
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for suggesting a feature for **agent-pdb**!
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Statement
+      description: What debugging workflow or pain point does this feature solve?
+      placeholder: I'm always frustrated when...
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the CLI command, Python API, UI behavior, or adapter you would like to see.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+      description: Have you considered any alternative approaches or workarounds?
+    validations:
+      required: false
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      description: Which part of agent-pdb does this affect?
+      options:
+        - Recording / Storage
+        - Provider / Framework Adapters
+        - CLI / Interactive Debugger
+        - Trace Diffing
+        - Time-Travel Replay
+        - Web UI
+        - Documentation / Examples
+        - Other
+    validations:
+      required: true
