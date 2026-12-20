@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 from collections.abc import Callable
-from typing import Any, TextIO
+from dataclasses import dataclass
+from typing import Any, Literal, TextIO
 
 from rich.console import Console
 from rich.panel import Panel
@@ -73,6 +75,69 @@ def _diff_state_dicts(
     return changes
 
 
+_TOKENS_BP_RE = re.compile(r"^tokens\s*>\s*(\d+)$", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class Breakpoint:
+    """Conditional breakpoint evaluated against recorded steps in :class:`InteractiveStepper`."""
+
+    bp_id: int
+    kind: Literal["error", "tool", "tokens"]
+    label: str
+    tool_name: str | None = None
+    token_threshold: int | None = None
+
+    def matches(self, step: StepRecord) -> bool:
+        """Return ``True`` when ``step`` satisfies this breakpoint condition."""
+        if self.kind == "error":
+            return (
+                step.kind == StepKind.ERROR
+                or step.error is not None
+                or step.error_type is not None
+                or step.metadata.get("status") == "error"
+            )
+        if self.kind == "tool":
+            return step.kind == StepKind.TOOL and step.name == self.tool_name
+        return (
+            self.token_threshold is not None
+            and step.tokens is not None
+            and step.tokens.total_tokens > self.token_threshold
+        )
+
+
+def _parse_breakpoint_spec(spec: str, bp_id: int) -> Breakpoint | None:
+    """Parse a conditional breakpoint specification string, or return ``None`` if invalid."""
+    cleaned = spec.strip()
+    if not cleaned:
+        return None
+    if cleaned.lower() == "error":
+        return Breakpoint(bp_id=bp_id, kind="error", label="error")
+
+    tokens_match = _TOKENS_BP_RE.match(cleaned)
+    if tokens_match is not None:
+        threshold = int(tokens_match.group(1))
+        return Breakpoint(
+            bp_id=bp_id,
+            kind="tokens",
+            label=f"tokens>{threshold}",
+            token_threshold=threshold,
+        )
+
+    parts = cleaned.split(maxsplit=1)
+    if parts[0].lower() == "tool" and len(parts) == 2:
+        tool_name = parts[1].strip()
+        if tool_name:
+            return Breakpoint(
+                bp_id=bp_id,
+                kind="tool",
+                label=f"tool {tool_name}",
+                tool_name=tool_name,
+            )
+
+    return None
+
+
 class InteractiveStepper:
     """Interactive ``pdb``-style terminal debugger for a recorded :class:`RunRecord`.
 
@@ -104,6 +169,8 @@ class InteractiveStepper:
         self._run = active_redactor.redact_run(run)
         self._steps: list[StepRecord] = sorted(self._run.steps, key=lambda s: s.step_index)
         self._cursor: int = 0
+        self._breakpoints: list[Breakpoint] = []
+        self._next_bp_id: int = 1
         self._input_stream: TextIO = input_stream if input_stream is not None else sys.stdin
         self._on_fork = on_fork
         if console is not None:
@@ -129,6 +196,11 @@ class InteractiveStepper:
     def current_index(self) -> int:
         """Return the 0-based cursor position into the sorted steps list."""
         return self._cursor
+
+    @property
+    def breakpoints(self) -> tuple[Breakpoint, ...]:
+        """Return active conditional breakpoints as an immutable tuple."""
+        return tuple(self._breakpoints)
 
     def _read_command(self) -> str | None:
         """Read a single command line from the input stream, returning None on EOF/interrupt."""
@@ -310,8 +382,14 @@ class InteractiveStepper:
         table.add_column("Command", style="bold cyan")
         table.add_column("Description")
         table.add_row("n / next", "Advance to the next step")
-        table.add_row("b / back", "Move back to the previous step")
+        table.add_row("p / prev / back", "Move back to the previous step")
         table.add_row("g <n> / goto <n>", "Jump to 1-based step number <n>")
+        table.add_row("b / break", "List active conditional breakpoints")
+        table.add_row("b error", "Break on any error step")
+        table.add_row("b tool <name>", "Break on tool step matching <name>")
+        table.add_row("b tokens><N>", "Break on step with total tokens > <N>")
+        table.add_row("c / continue", "Continue to the next matching breakpoint")
+        table.add_row("clear [id]", "Remove all breakpoints (or one by id)")
         table.add_row("i / inspect", "Inspect full input, output, state, error, and metadata")
         table.add_row("d / diff", "Show state diff from the previous step")
         table.add_row("l / list", "List all steps with current pointer '>'")
@@ -345,6 +423,91 @@ class InteractiveStepper:
             )
         )
 
+    def _render_breakpoints(self) -> None:
+        """Display all active conditional breakpoints."""
+        if not self._breakpoints:
+            self._console.print("No active breakpoints.")
+            return
+        table = Table(title="Active Breakpoints")
+        table.add_column("ID", justify="right", style="bold")
+        table.add_column("Condition", style="cyan")
+        for bp in self._breakpoints:
+            table.add_row(str(bp.bp_id), Text(bp.label))
+        self._console.print(table)
+
+    def _handle_breakpoint(self, arg: str) -> None:
+        """List active breakpoints or add a new conditional breakpoint."""
+        if not arg:
+            self._render_breakpoints()
+            return
+        bp = _parse_breakpoint_spec(arg, self._next_bp_id)
+        if bp is None:
+            self._console.print(
+                f"Invalid breakpoint: '{arg}'. "
+                "Examples: 'b error', 'b tool <name>', 'b tokens><N>'.",
+                markup=False,
+            )
+            return
+        for existing in self._breakpoints:
+            if existing.label == bp.label:
+                self._console.print(
+                    f"Breakpoint #{existing.bp_id} already set: {existing.label}",
+                    markup=False,
+                )
+                return
+        self._breakpoints.append(bp)
+        self._next_bp_id += 1
+        self._console.print(f"Breakpoint #{bp.bp_id} set: {bp.label}", markup=False)
+
+    def _handle_continue(self) -> None:
+        """Advance to the next step matching any active breakpoint."""
+        if not self._breakpoints:
+            self._console.print(
+                "No active breakpoints set. Use 'b error', 'b tool <name>', or 'b tokens><N>'."
+            )
+            return
+        for idx in range(self._cursor + 1, len(self._steps)):
+            step = self._steps[idx]
+            matched = [bp for bp in self._breakpoints if bp.matches(step)]
+            if matched:
+                self._cursor = idx
+                hit_desc = ", ".join(f"#{bp.bp_id} ({bp.label})" for bp in matched)
+                self._console.print(
+                    f"Hit breakpoint {hit_desc} at step #{step.step_index}.",
+                    markup=False,
+                )
+                self._render_step_summary()
+                return
+        self._console.print("No matching step found before end of run.")
+
+    def _handle_clear(self, arg: str) -> None:
+        """Remove all breakpoints or a single breakpoint by numeric ID."""
+        if not arg:
+            if not self._breakpoints:
+                self._console.print("No active breakpoints to clear.")
+                return
+            count = len(self._breakpoints)
+            self._breakpoints.clear()
+            self._console.print(f"Cleared {count} breakpoint(s).")
+            return
+        try:
+            target_id = int(arg)
+        except ValueError:
+            self._console.print(
+                f"Invalid breakpoint id: '{arg}'. Enter a breakpoint number or 'clear' for all.",
+                markup=False,
+            )
+            return
+        for idx, bp in enumerate(self._breakpoints):
+            if bp.bp_id == target_id:
+                removed = self._breakpoints.pop(idx)
+                self._console.print(
+                    f"Cleared breakpoint #{removed.bp_id} ({removed.label}).",
+                    markup=False,
+                )
+                return
+        self._console.print(f"Breakpoint #{target_id} not found.")
+
     def handle_command(self, raw_cmd: str) -> bool:
         """Process a single debugger command.
 
@@ -377,12 +540,24 @@ class InteractiveStepper:
                 self._render_step_summary()
             return True
 
-        if cmd in ("b", "back", "p", "prev"):
+        if cmd in ("back", "p", "prev"):
             if self._cursor == 0:
                 self._console.print("Already at the first step.")
             else:
                 self._cursor -= 1
                 self._render_step_summary()
+            return True
+
+        if cmd in ("b", "break"):
+            self._handle_breakpoint(arg)
+            return True
+
+        if cmd in ("c", "continue", "cont"):
+            self._handle_continue()
+            return True
+
+        if cmd == "clear":
+            self._handle_clear(arg)
             return True
 
         if cmd in ("g", "goto"):
