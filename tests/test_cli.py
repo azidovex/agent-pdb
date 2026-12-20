@@ -511,3 +511,76 @@ def test_cli_regression_rich_markup_secret_redaction_dry_run_bounds_and_oserror(
         ["--db", str(db_path), "export", "mark2222", "--format", "json", "--output", str(out_dir)],
     )
     assert res_oserr.exit_code == 1
+
+
+def test_cli_prune_dry_run_delete_vacuum_and_validation(tmp_path: Path) -> None:
+    """agent-pdb prune validates flags and handles dry-run, retention, vacuum, and empty DB."""
+    from datetime import UTC, datetime, timedelta
+
+    db_path = tmp_path / "prune_cli.sqlite"
+
+    missing = runner.invoke(app, ["--db", str(db_path), "prune"])
+    assert missing.exit_code == 2
+
+    empty = runner.invoke(app, ["--db", str(db_path), "prune", "--keep-last", "5"])
+    assert empty.exit_code == 0
+    assert "No runs matched" in empty.output
+
+    now = datetime.now(UTC)
+    with TraceStore(db_path) as store:
+        store.save_run(
+            RunRecord(
+                run_id="old111111111",
+                name="old-agent",
+                status=RunStatus.COMPLETED,
+                started_at=now - timedelta(days=30),
+                steps=[
+                    StepRecord(
+                        step_index=1,
+                        run_id="old111111111",
+                        kind=StepKind.TOOL,
+                        name="step1",
+                    )
+                ],
+            )
+        )
+        store.save_run(
+            RunRecord(
+                run_id="mid222222222",
+                name="mid-agent",
+                status=RunStatus.COMPLETED,
+                started_at=now - timedelta(days=5),
+            )
+        )
+        store.save_run(
+            RunRecord(
+                run_id="new333333333",
+                name="new-agent",
+                status=RunStatus.COMPLETED,
+                started_at=now - timedelta(hours=1),
+            )
+        )
+
+    dry = runner.invoke(
+        app, ["--db", str(db_path), "prune", "--older-than-days", "14", "--dry-run"]
+    )
+    assert dry.exit_code == 0
+    assert "old111111111" in dry.output
+    assert "Dry run: would delete 1 run(s)." in dry.output
+    with TraceStore(db_path) as store:
+        assert len(store.list_runs()) == 3
+
+    by_age = runner.invoke(
+        app, ["--db", str(db_path), "prune", "--older-than-days", "14", "--vacuum"]
+    )
+    assert by_age.exit_code == 0
+    assert "Deleted 1 run(s). Vacuumed database." in by_age.output
+    with TraceStore(db_path) as store:
+        assert [r.run_id for r in store.list_runs()] == ["new333333333", "mid222222222"]
+        assert store.get_steps("old111111111") == []
+
+    by_keep = runner.invoke(app, ["--db", str(db_path), "prune", "--keep-last", "1"])
+    assert by_keep.exit_code == 0
+    assert "Deleted 1 run(s)." in by_keep.output
+    with TraceStore(db_path) as store:
+        assert [r.run_id for r in store.list_runs()] == ["new333333333"]

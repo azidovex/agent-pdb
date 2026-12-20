@@ -8,7 +8,7 @@ import sqlite3
 import threading
 import time
 from collections.abc import Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import TracebackType
 from typing import Any
@@ -944,3 +944,85 @@ class TraceStore:
                     return cur.rowcount > 0
             except sqlite3.Error as exc:
                 raise TraceStoreError(f"Failed to delete run '{run_id}': {exc}") from exc
+
+    def prune_runs(
+        self,
+        *,
+        older_than_days: int | None = None,
+        keep_last: int | None = None,
+        dry_run: bool = False,
+        vacuum: bool = False,
+        now: datetime | None = None,
+    ) -> list[RunRecord]:
+        """Delete old runs (and cascade-delete their steps) by age and/or count.
+
+        Args:
+            older_than_days: Delete runs with started_at older than this many days.
+            keep_last: Retain at most this many most-recent runs (ordered by started_at).
+            dry_run: When True, return matching runs without deleting or vacuuming.
+            vacuum: When True (and dry_run is False), run SQLite VACUUM after deletion.
+            now: Optional reference timestamp (defaults to current UTC time).
+
+        Returns:
+            List of RunRecord objects that were deleted (or would be deleted in dry-run).
+
+        Raises:
+            ValueError: If neither retention option is specified or either value is negative.
+            TraceStoreError: On SQLite errors.
+        """
+        if older_than_days is None and keep_last is None:
+            raise ValueError("Must specify at least one of older_than_days or keep_last.")
+        if older_than_days is not None and older_than_days < 0:
+            raise ValueError("older_than_days must be >= 0.")
+        if keep_last is not None and keep_last < 0:
+            raise ValueError("keep_last must be >= 0.")
+
+        if now is None:
+            reference_now = datetime.now(UTC)
+        elif now.tzinfo is None:
+            reference_now = now.replace(tzinfo=UTC)
+        else:
+            reference_now = now.astimezone(UTC)
+
+        cutoff = (
+            reference_now - timedelta(days=older_than_days) if older_than_days is not None else None
+        )
+
+        with self._lock:
+            self._ensure_open()
+            try:
+                rows = self._conn.execute(
+                    "SELECT * FROM runs ORDER BY started_at DESC, run_id DESC"
+                ).fetchall()
+            except sqlite3.Error as exc:
+                raise TraceStoreError(f"Failed to query runs for pruning: {exc}") from exc
+
+            all_runs = [self._row_to_run(row, []) for row in rows]
+            candidates: list[RunRecord] = []
+            for idx, run in enumerate(all_runs):
+                exceeds_keep = keep_last is not None and idx >= keep_last
+                exceeds_age = cutoff is not None and run.started_at < cutoff
+                if exceeds_keep or exceeds_age:
+                    candidates.append(run)
+
+            if not dry_run and candidates:
+                run_ids = [r.run_id for r in candidates]
+                try:
+                    with self._conn:
+                        for start in range(0, len(run_ids), 500):
+                            chunk = run_ids[start : start + 500]
+                            placeholders = ",".join("?" for _ in chunk)
+                            self._conn.execute(
+                                f"DELETE FROM runs WHERE run_id IN ({placeholders})",
+                                chunk,
+                            )
+                except sqlite3.Error as exc:
+                    raise TraceStoreError(f"Failed to prune runs: {exc}") from exc
+
+            if vacuum and not dry_run:
+                try:
+                    self._conn.execute("VACUUM")
+                except sqlite3.Error as exc:
+                    raise TraceStoreError(f"Failed to vacuum trace database: {exc}") from exc
+
+            return candidates
