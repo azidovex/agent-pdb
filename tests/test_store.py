@@ -401,3 +401,84 @@ def test_store_regression_name_tags_redaction_like_escaping_corrupt_row_and_init
     for t in threads:
         t.join()
     assert race_errors == []
+
+
+def test_prune_runs_older_than_days_cascades_steps(tmp_path: Path) -> None:
+    """prune_runs(older_than_days=...) deletes old runs and cascades to steps."""
+    db_path = tmp_path / "prune_age.sqlite"
+    now = datetime(2026, 12, 20, 12, 0, 0, tzinfo=UTC)
+    with TraceStore(db_path) as store:
+        old_run = RunRecord(
+            run_id="run-old-001",
+            name="old-agent",
+            status=RunStatus.COMPLETED,
+            started_at=now - timedelta(days=20),
+            steps=[
+                StepRecord(
+                    step_index=1,
+                    run_id="run-old-001",
+                    kind=StepKind.TOOL,
+                    name="lookup",
+                )
+            ],
+        )
+        fresh_run = RunRecord(
+            run_id="run-fresh-001",
+            name="fresh-agent",
+            status=RunStatus.COMPLETED,
+            started_at=now - timedelta(days=2),
+            steps=[
+                StepRecord(
+                    step_index=1,
+                    run_id="run-fresh-001",
+                    kind=StepKind.TOOL,
+                    name="lookup",
+                )
+            ],
+        )
+        store.save_run(old_run)
+        store.save_run(fresh_run)
+
+        dry = store.prune_runs(older_than_days=14, dry_run=True, now=now)
+        assert [r.run_id for r in dry] == ["run-old-001"]
+        assert len(store.list_runs()) == 2
+        assert len(store.get_steps("run-old-001")) == 1
+
+        deleted = store.prune_runs(older_than_days=14, vacuum=True, now=now)
+        assert [r.run_id for r in deleted] == ["run-old-001"]
+        assert [r.run_id for r in store.list_runs()] == ["run-fresh-001"]
+        assert store.get_steps("run-old-001") == []
+        assert len(store.get_steps("run-fresh-001")) == 1
+
+
+def test_prune_runs_keep_last_combined_and_edge_cases(tmp_path: Path) -> None:
+    """prune_runs supports keep_last, combined criteria, empty DB, and input validation."""
+    db_path = tmp_path / "prune_keep.sqlite"
+    now = datetime(2026, 12, 20, 12, 0, 0, tzinfo=UTC)
+    with TraceStore(db_path) as store:
+        assert store.prune_runs(keep_last=5, now=now) == []
+
+        with pytest.raises(ValueError, match="at least one"):
+            store.prune_runs()
+        with pytest.raises(ValueError, match="older_than_days"):
+            store.prune_runs(older_than_days=-1)
+        with pytest.raises(ValueError, match="keep_last"):
+            store.prune_runs(keep_last=-1)
+
+        for idx, days_ago in enumerate((30, 10, 5, 1), start=1):
+            store.save_run(
+                RunRecord(
+                    run_id=f"run-00{idx}",
+                    name=f"agent-{idx}",
+                    status=RunStatus.COMPLETED,
+                    started_at=now - timedelta(days=days_ago),
+                )
+            )
+
+        deleted = store.prune_runs(older_than_days=20, keep_last=2, now=now)
+        assert {r.run_id for r in deleted} == {"run-001", "run-002"}
+        assert [r.run_id for r in store.list_runs()] == ["run-004", "run-003"]
+
+        cleared = store.prune_runs(keep_last=0, now=now)
+        assert len(cleared) == 2
+        assert store.list_runs() == []

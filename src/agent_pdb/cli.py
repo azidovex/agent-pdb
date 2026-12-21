@@ -1083,3 +1083,79 @@ def check_cmd(
 
     if any(not r.passed for r in results):
         raise typer.Exit(1)
+
+
+@app.command()
+def prune(
+    ctx: typer.Context,
+    older_than_days: Annotated[
+        int | None,
+        typer.Option("--older-than-days", min=0, help="Delete runs older than N days."),
+    ] = None,
+    keep_last: Annotated[
+        int | None,
+        typer.Option("--keep-last", min=0, help="Keep only the N most recent runs."),
+    ] = None,
+    dry_run: Annotated[
+        bool,
+        typer.Option("--dry-run", help="Show runs that would be deleted without modifying the DB."),
+    ] = False,
+    vacuum: Annotated[
+        bool,
+        typer.Option("--vacuum", help="Run SQLite VACUUM after deletion to reclaim disk space."),
+    ] = False,
+) -> None:
+    """Prune old recorded runs from the local SQLite trace database."""
+    if older_than_days is None and keep_last is None:
+        _err_console.print(
+            "[bold red]Error:[/bold red] Specify at least one of --older-than-days or --keep-last."
+        )
+        raise typer.Exit(2)
+
+    state = _get_state(ctx)
+    store, _cfg, redactor = _open_store(state)
+    with store:
+        try:
+            pruned = store.prune_runs(
+                older_than_days=older_than_days,
+                keep_last=keep_last,
+                dry_run=dry_run,
+                vacuum=vacuum,
+            )
+        except (ValueError, TraceStoreError) as exc:
+            _err_console.print(f"[bold red]Error:[/bold red] {exc}")
+            raise typer.Exit(1) from exc
+
+    if not pruned:
+        suffix = " Vacuumed database." if (vacuum and not dry_run) else ""
+        _console.print(f"[dim]No runs matched prune criteria.{suffix}[/dim]")
+        return
+
+    title = (
+        f"Dry Run: {len(pruned)} run(s) would be deleted"
+        if dry_run
+        else f"Pruned {len(pruned)} run(s)"
+    )
+    table = Table(title=title)
+    table.add_column("Run ID", style="cyan", no_wrap=True)
+    table.add_column("Name")
+    table.add_column("Status")
+    table.add_column("Started At", style="dim")
+    table.add_column("Steps", justify="right")
+
+    for run in pruned:
+        status_style = _STATUS_STYLES.get(run.status, "white")
+        table.add_row(
+            Text(run.run_id[:12]),
+            Text(redactor.redact_text(run.name)),
+            Text(run.status.value, style=status_style),
+            Text(run.started_at.strftime("%Y-%m-%d %H:%M:%S UTC")),
+            Text(str(run.total_steps)),
+        )
+
+    _console.print(table)
+    if dry_run:
+        _console.print(f"[yellow]Dry run: would delete {len(pruned)} run(s).[/yellow]")
+    else:
+        vac_note = " Vacuumed database." if vacuum else ""
+        _console.print(f"[green]Deleted {len(pruned)} run(s).{vac_note}[/green]")
