@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Optional LangGraph callback adapter (`agent_pdb.adapters.langgraph`) that records chain/node, tool,
+  and LLM callback events (including errors and token usage) into an active `AgentSession`.
+
 ## [0.1.0] - 2026-12-20
 
 ### Added

@@ -78,6 +78,27 @@ traced_chat = ollama_chat(my_ollama_chat_fn, name="ollama.chat")
 
 All wrappers are **idempotent** — wrapping the same client twice will never double-record steps.
 
+## Optional framework adapters
+
+### LangGraph callback adapter
+
+Pass the optional LangGraph callback adapter in `config={"callbacks": [...]}`. It records chain/node,
+tool, and LLM start/end events (including errors and token usage) as `agent-pdb` steps. It is
+duck-typed and imports no LangChain module, so `agent-pdb` keeps zero framework dependencies.
+
+```python
+from agent_pdb import AgentSession
+from agent_pdb.adapters.langgraph import langgraph_callback
+
+with AgentSession(name="research-graph") as session:
+    graph.invoke(
+        {"messages": [{"role": "user", "content": "hello"}]},
+        config={"callbacks": [langgraph_callback()]},
+    )
+```
+
+Use `LangGraphCallbackAdapter(record_chains=False)` to record only LLM and tool steps.
+
 ## Configuration (`.agent-pdb.toml`)
 
 `load_config()` discovers `.agent-pdb.toml` in the current or parent directories:
