@@ -6,6 +6,7 @@ import base64
 import dataclasses
 import math
 import os
+import re
 from collections.abc import Mapping, Sequence
 from datetime import UTC, date, datetime, time
 from decimal import Decimal
@@ -14,7 +15,7 @@ from pathlib import Path
 from typing import Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 _MAX_BYTES_INLINE = 65_536
 
@@ -325,6 +326,10 @@ class AgentPdbConfig(BaseModel):
         default_factory=list,
         description="Additional regular expressions whose matches are redacted.",
     )
+    extra_redaction_patterns: list[str] = Field(
+        default_factory=list,
+        description="Extra regular expressions whose matches are redacted.",
+    )
     default_host: str = Field(
         default="127.0.0.1",
         min_length=1,
@@ -336,6 +341,30 @@ class AgentPdbConfig(BaseModel):
         le=65535,
         description="Default TCP port for the offline Web UI.",
     )
+
+    @field_validator("custom_redaction_patterns", "extra_redaction_patterns")
+    @classmethod
+    def _validate_redaction_patterns(cls, patterns: list[str]) -> list[str]:
+        """Validate that every configured redaction regex compiles cleanly."""
+        validated: list[str] = []
+        for idx, pattern in enumerate(patterns):
+            if not pattern:
+                raise ValueError(f"Redaction regex pattern at index {idx} must not be empty.")
+            try:
+                re.compile(pattern)
+            except re.error as exc:
+                raise ValueError(
+                    f"Invalid redaction regex pattern at index {idx} ({pattern!r}): {exc}"
+                ) from exc
+            validated.append(pattern)
+        return validated
+
+    @property
+    def all_redaction_patterns(self) -> tuple[str, ...]:
+        """Return all configured custom and extra redaction regex patterns in order."""
+        return tuple(
+            dict.fromkeys((*self.custom_redaction_patterns, *self.extra_redaction_patterns))
+        )
 
     @property
     def db_path(self) -> Path:

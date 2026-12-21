@@ -23,12 +23,34 @@ Secrets are scrubbed automatically by `Redactor` across three boundaries:
 - `Bearer` / `Basic` authorization headers, JWTs, and PEM private key blocks
 - Credential URLs (`https://user:pass@host`, `postgres://user:pass@host`, etc.)
 - Generic sensitive key-value pairs (`password`, `secret`, `token`, `api_key`) in dicts, text, and JSON-encoded strings
-- Custom user-defined regexes via `custom_redaction_patterns` in `.agent-pdb.toml`
+- Custom user-defined regexes via `extra_redaction_patterns` (or legacy `custom_redaction_patterns`) in `pyproject.toml`, `agent-pdb.toml`, or `.agent-pdb.toml`, or via `--redact-pattern` on the CLI
+
+### Custom Redaction Patterns
+
+Configure project-wide regex patterns in `pyproject.toml`:
+
+```toml
+[tool.agent-pdb]
+extra_redaction_patterns = [
+    "INTERNAL_TOKEN_[A-Z0-9]{16}",
+    "\b\d{3}-\d{2}-\d{4}\b",
+]
+```
+
+Or in `agent-pdb.toml` / `.agent-pdb.toml`:
+
+```toml
+[agent-pdb]
+extra_redaction_patterns = ["INTERNAL_TOKEN_[A-Z0-9]{16}"]
+```
+
+Patterns are validated when configuration is loaded so invalid regular expressions fail fast with a clear `ConfigError`. You can also pass one-off patterns on the CLI with `--redact-pattern` (repeatable) or construct a `Redactor` programmatically:
 
 ```python
-from agent_pdb import Redactor
+from agent_pdb import AgentPdbConfig, Redactor
 
-redactor = Redactor(custom_patterns=[r"INTERNAL_TOKEN_[A-Z0-9]{16}"])
+cfg = AgentPdbConfig(extra_redaction_patterns=[r"INTERNAL_TOKEN_[A-Z0-9]{16}"])
+redactor = Redactor.from_config(cfg)
 clean = redactor.redact_value({"auth": "Bearer sk-proj-secret1234567890"})
 ```
 
