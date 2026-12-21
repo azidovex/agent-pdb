@@ -63,7 +63,7 @@ def test_stepper_navigation_inspect_diff_list_help_fork_quit(
 
     commands = [
         "",  # blank ignored
-        "b",  # already at first step
+        "back",  # already at first step
         "d",  # step #1 initial state snapshot
         "h",  # help
         "?",  # help alias
@@ -173,3 +173,126 @@ def test_stepper_regression_rich_markup_and_bool_vs_int_state_diff(
     assert "nested.flag" in out
     assert "true" in out
     assert "1" in out
+
+
+def test_stepper_conditional_breakpoints_error_tool_tokens_and_clear(
+    make_run: Callable[..., RunRecord],
+    make_step: Callable[..., StepRecord],
+) -> None:
+    """Exercise b error, b tool <name>, b tokens><N>, c, b listing, clear, and invalid inputs."""
+    steps = [
+        make_step(
+            step_index=1,
+            kind=StepKind.LLM,
+            name="planner",
+            tokens=TokenUsage(prompt_tokens=10, completion_tokens=5),
+        ),
+        make_step(
+            step_index=2,
+            kind=StepKind.TOOL,
+            name="search_docs",
+            tokens=TokenUsage(prompt_tokens=0, completion_tokens=0),
+        ),
+        make_step(
+            step_index=3,
+            kind=StepKind.LLM,
+            name="synthesizer",
+            tokens=TokenUsage(prompt_tokens=120, completion_tokens=80),
+        ),
+        make_step(
+            step_index=4,
+            kind=StepKind.TOOL,
+            name="write_file",
+            error="permission denied",
+            error_type="PermissionError",
+        ),
+        make_step(
+            step_index=5,
+            kind=StepKind.ERROR,
+            name="crash",
+            error="fatal",
+        ),
+    ]
+    run = make_run(run_id="run-bp", name="bp-demo", steps=steps)
+
+    commands = [
+        "b",  # no active breakpoints
+        "c",  # continue without breakpoints
+        "clear",  # clear when empty
+        "b unknown_cond",  # invalid
+        "b tool",  # missing tool name
+        "b tokens>abc",  # invalid int
+        "b tool search_docs",  # #1
+        "b tool search_docs",  # duplicate ignored
+        "b tokens>150",  # #2
+        "b error",  # #3
+        "b",  # list active breakpoints
+        "c",  # hits #1 at step 2
+        "c",  # hits #2 at step 3
+        "c",  # hits #3 at step 4 (tool step with error)
+        "c",  # hits #3 at step 5 (ERROR kind)
+        "c",  # no more matching steps
+        "clear abc",  # invalid id
+        "clear 99",  # missing id
+        "clear 2",  # remove #2
+        "clear",  # remove remaining (#1, #3)
+        "b",  # empty again
+        "q",
+    ]
+    stepper, out = _run_scripted_stepper(run, commands)
+
+    assert stepper.breakpoints == ()
+    assert stepper.current_step is not None
+    assert stepper.current_step.step_index == 5
+
+    assert "No active breakpoints." in out
+    assert "No active breakpoints set." in out
+    assert "No active breakpoints to clear." in out
+    assert "Invalid breakpoint: 'unknown_cond'" in out
+    assert "Invalid breakpoint: 'tool'" in out
+    assert "Invalid breakpoint: 'tokens>abc'" in out
+    assert "Breakpoint #1 set: tool search_docs" in out
+    assert "Breakpoint #1 already set: tool search_docs" in out
+    assert "Breakpoint #2 set: tokens>150" in out
+    assert "Breakpoint #3 set: error" in out
+    assert "Active Breakpoints" in out
+    assert "Hit breakpoint #1 (tool search_docs) at step #2." in out
+    assert "Hit breakpoint #2 (tokens>150) at step #3." in out
+    assert "Hit breakpoint #3 (error) at step #4." in out
+    assert "Hit breakpoint #3 (error) at step #5." in out
+    assert "No matching step found before end of run." in out
+    assert "Invalid breakpoint id: 'abc'" in out
+    assert "Breakpoint #99 not found." in out
+    assert "Cleared breakpoint #2 (tokens>150)." in out
+    assert "Cleared 2 breakpoint(s)." in out
+
+
+def test_stepper_breakpoint_tokens_spaces_and_metadata_error_status(
+    make_run: Callable[..., RunRecord],
+    make_step: Callable[..., StepRecord],
+) -> None:
+    """b tokens > <N> handles spaces and b error matches metadata status == 'error'."""
+    steps = [
+        make_step(step_index=1, kind=StepKind.LLM, name="start", tokens=None),
+        make_step(
+            step_index=2,
+            kind=StepKind.LLM,
+            name="heavy",
+            tokens=TokenUsage(total_tokens=500),
+        ),
+        make_step(
+            step_index=3,
+            kind=StepKind.TOOL,
+            name="api_call",
+            metadata={"status": "error"},
+        ),
+    ]
+    run = make_run(run_id="run-bp-edge", steps=steps)
+    stepper, out = _run_scripted_stepper(
+        run,
+        ["b tokens > 499", "b error", "c", "c", "q"],
+    )
+    assert stepper.current_step is not None
+    assert stepper.current_step.step_index == 3
+    assert "Hit breakpoint #1 (tokens>499) at step #2." in out
+    assert "Hit breakpoint #2 (error) at step #3." in out

@@ -34,8 +34,14 @@ Inside `agent-pdb step <run-id>`, use familiar debugger commands:
 | Command | Action |
 | --- | --- |
 | `n` | Move to the next step |
-| `b` / `p` | Move to the previous step |
+| `p` / `prev` / `back` | Move to the previous step |
 | `g <n>` | Jump directly to 1-based step `n` |
+| `b` / `break` | List active conditional breakpoints |
+| `b error` | Break on any error step |
+| `b tool <name>` | Break on any tool step matching `<name>` |
+| `b tokens><N>` | Break on any step whose total tokens exceed `<N>` |
+| `c` / `continue` | Advance to the next step matching an active breakpoint |
+| `clear [id]` | Remove all breakpoints (or remove one by id) |
 | `i` | Inspect full input, output, state snapshot, error, and metadata |
 | `d` | Show state snapshot diff compared to the previous step |
 | `l` | List all steps with the current pointer `>` |
