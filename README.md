@@ -84,6 +84,14 @@ python sample_agent.py
 agent-pdb ui              # opens offline Web UI at http://127.0.0.1:8765/
 ```
 
+### Use as an Agent Skill
+
+Install the vendor-neutral [Agent Skill](skills/agent-pdb/SKILL.md) for Claude Code, Codex, Cursor, Antigravity, or Agensi.io:
+
+```bash
+npx skills add azidovex/agent-pdb
+```
+
 ---
 
 ## Core Workflows
