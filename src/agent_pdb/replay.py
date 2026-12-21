@@ -6,7 +6,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 
 from agent_pdb.models import RunRecord, StepKind, StepRecord
-from agent_pdb.recorder import AgentSession, ReplayResolution
+from agent_pdb.recorder import AgentSession, ReplayResolution, _aggregate_stream_chunks
 from agent_pdb.store import TraceStore, TraceStoreError
 
 
@@ -105,14 +105,46 @@ class ReplayContext:
         if nested_count > 0:
             extra_meta["nested_step_count"] = nested_count
 
+        is_stream = bool(parent_step.metadata.get("stream", False))
+
         if step_index in self._overrides:
+            override_val = self._overrides[step_index]
+            if is_stream:
+                override_chunks: tuple[Any, ...] = (
+                    tuple(override_val)
+                    if isinstance(override_val, (list, tuple))
+                    else (override_val,)
+                )
+                extra_meta["stream"] = True
+                extra_meta["chunks"] = list(override_chunks)
+                extra_meta["chunk_count"] = len(override_chunks)
+                return ReplayResolution(
+                    output_data=_aggregate_stream_chunks(override_chunks),
+                    tokens=None,
+                    metadata=extra_meta,
+                    overridden=True,
+                    nested_steps=nested_steps,
+                    stream=True,
+                    chunks=override_chunks,
+                )
             return ReplayResolution(
-                output_data=self._overrides[step_index],
+                output_data=override_val,
                 tokens=None,
                 metadata=extra_meta,
                 overridden=True,
                 nested_steps=nested_steps,
             )
+
+        recorded_chunks: tuple[Any, ...] = ()
+        if is_stream:
+            raw_chunks = parent_step.metadata.get("chunks")
+            if isinstance(raw_chunks, list):
+                recorded_chunks = tuple(raw_chunks)
+            elif parent_step.output_data is not None:
+                recorded_chunks = (parent_step.output_data,)
+            extra_meta["stream"] = True
+            extra_meta["chunks"] = list(recorded_chunks)
+            extra_meta["chunk_count"] = len(recorded_chunks)
 
         return ReplayResolution(
             output_data=parent_step.output_data,
@@ -122,6 +154,8 @@ class ReplayContext:
             error_type=parent_step.error_type,
             overridden=False,
             nested_steps=nested_steps,
+            stream=is_stream,
+            chunks=recorded_chunks,
         )
 
 
